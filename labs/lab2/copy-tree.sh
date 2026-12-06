@@ -1,24 +1,28 @@
 #!/bin/bash
 
-# проверка обязательных команд
-# независимость арг. от местоположения
-# --help длинная справка
-# скрыть ошибки от внешних команд
-
-# EOF_USAGE - метка начала и конца блока
-# ${0##*/} - имя файла скрипта
+# Copy the directory structure of SOURCE to TARGET without copying files.
 
 usage() {
-    cat << EOF_USAGE
-Usage: ${0##*/} [-hvn] SOURCE TARGET
+    printf 'Usage: %s [-hvn] [--] SOURCE TARGET\n' "${0##*/}"
+    printf '%s\n' \
+        '    -h        Display a brief usage summary' \
+        '    -v        Display created directories' \
+        '    -n        Display planned paths without creating directories' \
+        '    --help    Display details and examples'
+}
 
-Copy directory structure without copying files.
-
-Options:
-    -h    Display this help
-    -v    Display created directories
-    -n    Display planned paths without creating directories
-EOF_USAGE
+long_help() {
+    usage
+    printf '\n'
+    printf '%s\n' \
+        'Copy the directory structure of SOURCE to TARGET without copying files.' \
+        'SOURCE must be an existing directory. TARGET is created if necessary.' \
+        'Relative paths are resolved from the current working directory.' \
+        'Options may appear before, between, or after the paths. Short options may be combined.' \
+        'Use -- to end option parsing before a path beginning with a dash.' \
+        'The dry-run option (-n) takes precedence over verbose output (-v).'
+    printf '\nExamples:\n  %s -v ./source ./target\n  %s ./source ./target -n\n  %s -- -source -target\n' \
+        "${0##*/}" "${0##*/}" "${0##*/}"
 }
 
 die() {
@@ -28,39 +32,59 @@ die() {
 
 verbose=false
 dry_run=false
+paths=()
 
-#              ↓ - вкл. ручную обработку ошибок (1)
-while getopts ':hvn' opt; do
-    case "$opt" in
-        h) usage; exit 0 ;;
-        v) verbose=true ;;
-        n) dry_run=true ;;
-        \?) die "Unknown option: -$OPTARG" ;; # <- за счёт этого (1) можем вывести своё сообщение
+while (( $# > 0 )); do
+    case "$1" in
+        --help) long_help; exit 0 ;;
+        --)
+            shift
+            paths+=("$@")
+            break
+            ;;
+        --*) die "Unknown option: $1" ;;
+        -?*)
+            OPTIND=1  # getopts получает новый список из одного аргумента.
+            while getopts ':hvn' opt "$1"; do
+                case "$opt" in
+                    h) usage; exit 0 ;;
+                    v) verbose=true ;;
+                    n) dry_run=true ;;
+                    \?) die "Unknown option: -$OPTARG" ;;
+                esac
+            done
+            ;;
+        *) paths+=("$1") ;;
     esac
+    shift
 done
 
-shift "$((OPTIND - 1))" # убираем из списка агруметтов всё, что обработано до этого
+# Восстанавливаем позиционные аргументы в исходном порядке.
+set -- "${paths[@]}"
 
-#   ↓ - число аргументов 
+#   ↓ - число аргументов
 [[ $# -eq 2 ]] || die "Expected exactly two directory paths"
 
 #   ↓ - directory 
 [[ -d "$1" ]] || die "Invalid source directory: $1"
 
-#   ↓ - non-emply
+#   ↓ - non-empty
 [[ -n "$2" ]] || die "Empty target path"
 
-#                                       ↓ - требуем существование пути (z) вывод завершется \0 
-# d - парный флаг, читает до \0
-IFS= read -r -d '' source < <(realpath -ez -- "$1") \
-    || die "Invalid source path: $1"
-#↑ - отключаем разбиение на поля через пробел 
+for dependency in realpath find mkdir mktemp rm; do
+    command -v "$dependency" >/dev/null 2>&1 || die "Required command not found: $dependency"
+done
 
-#                                       ↓ - разрешем отсутствие части пути 
-IFS= read -r -d '' target < <(realpath -mz -- "$2") \
+# realpath -e требует существующий путь, -z завершает вывод нулевым байтом.
+# read -d '' читает до этого байта, а IFS= сохраняет пробелы по краям.
+IFS= read -r -d '' source < <(realpath -ez -- "$1" 2>/dev/null) \
+    || die "Invalid source path: $1"
+
+# realpath -m разрешает отсутствующие части пути.
+IFS= read -r -d '' target < <(realpath -mz -- "$2" 2>/dev/null) \
     || die "Invalid target path: $2"
 
- # если нe каталог, ошибка
+# Если цель уже существует, она должна быть каталогом.
 if [[ -e "$target" && ! -d "$target" ]]; then
     die "Target is not a directory: $target"
 fi
@@ -70,13 +94,12 @@ if "$verbose"; then
     mkdir_opts+=(-v)
 fi
 
-# создаём временный со снапшотом
-snapshot=$(mktemp) || die "Cannot create snapshot"
-# при завершении удаляем
-trap 'rm -f -- "$snapshot"' EXIT
+snapshot=$(mktemp 2>/dev/null) || die "Cannot create snapshot"
+# при завершении удаляем временный файл
+trap 'rm -f -- "$snapshot" 2>/dev/null || die "Cannot remove snapshot: $snapshot"' EXIT
 
-# пишем в этот файл обход в глубину через find
-find "$source" -type d -printf '%P\0' > "$snapshot" \
+# завершаем обход до начала создания целевых каталогов
+find "$source" -type d -printf '%P\0' 2>/dev/null > "$snapshot" \
     || die "Cannot read source directory: $source"
 
 while IFS= read -r -d '' path; do
@@ -88,7 +111,7 @@ while IFS= read -r -d '' path; do
     if "$dry_run"; then
         printf '%s\n' "$destination" || die "Cannot write output"
     else
-        mkdir "${mkdir_opts[@]}" -- "$destination" \
+        mkdir "${mkdir_opts[@]}" -- "$destination" 2>/dev/null \
             || die "Cannot create directory: $destination"
     fi
 done < "$snapshot" || die "Cannot process snapshot"
