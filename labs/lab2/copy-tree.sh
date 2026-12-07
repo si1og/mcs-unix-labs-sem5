@@ -30,6 +30,30 @@ die() {
     exit 1
 }
 
+create_directory() {
+    local destination=$1 directory index status=0
+    local -a missing=()
+
+    if "$verbose"; then
+        # Include any parent directories created by mkdir -p.
+        directory=$destination
+        while [[ ! -d "$directory" ]]; do
+            missing+=("$directory")
+            directory=${directory%/*}
+            directory=${directory:-/}
+        done
+    fi
+
+    mkdir -p -- "$destination" 2>/dev/null || status=$?
+    for ((index = ${#missing[@]} - 1; index >= 0; --index)); do
+        directory=${missing[index]}
+        if [[ -d "$directory" ]]; then
+            printf 'Created directory: %s\n' "$directory" || die "Cannot write output"
+        fi
+    done
+    (( status == 0 )) || die "Cannot create directory: $destination"
+}
+
 verbose=false
 dry_run=false
 paths=()
@@ -89,11 +113,6 @@ if [[ -e "$target" && ! -d "$target" ]]; then
     die "Target is not a directory: $target"
 fi
 
-mkdir_opts=(-p)
-if "$verbose"; then
-    mkdir_opts+=(-v)
-fi
-
 snapshot=$(mktemp 2>/dev/null) || die "Cannot create snapshot"
 # при завершении удаляем временный файл
 trap 'rm -f -- "$snapshot" 2>/dev/null || die "Cannot remove snapshot: $snapshot"' EXIT
@@ -111,7 +130,6 @@ while IFS= read -r -d '' path; do
     if "$dry_run"; then
         printf '%s\n' "$destination" || die "Cannot write output"
     else
-        mkdir "${mkdir_opts[@]}" -- "$destination" 2>/dev/null \
-            || die "Cannot create directory: $destination"
+        create_directory "$destination"
     fi
 done < "$snapshot" || die "Cannot process snapshot"
