@@ -394,13 +394,39 @@ static int run_daemon(bool foreground, const sigset_t *signals, const char *conf
 
 static void usage(const char *program, FILE *stream)
 {
-    fprintf(stream, "Usage: %s [--foreground] [CONFIG]\n", program);
+    fprintf(stream, "Usage: %s [--foreground] [CONFIG]\n"
+                    "       %s -h | --help\n", program, program);
+}
+
+static void detailed_help(const char *program)
+{
+    usage(program, stdout);
+    puts("\nRecursively monitor a directory for added, modified, and deleted files.\n"
+         "\nOptions:\n"
+         "  --foreground   Stay in the foreground. By default the daemon runs in\n"
+         "                 the background and prints its PID.\n"
+         "  -h             Show brief usage.\n"
+         "  --help         Show this detailed help.\n"
+         "\nConfiguration:\n"
+         "  CONFIG defaults to ./daemon.conf. Set directory to the directory to\n"
+         "  watch and interval_seconds to a positive number of seconds.\n"
+         "  Relative directory paths are resolved from the config file's directory.\n"
+         "  The daemon writes daemon.log next to the config file.\n"
+         "\nSignals:\n"
+         "  SIGHUP         Reload the configuration and reopen daemon.log.\n"
+         "  SIGTERM        Log a shutdown message and stop.");
+    printf("\nExamples:\n  %s --foreground ./daemon.conf\n  %s /path/to/daemon.conf\n",
+           program, program);
 }
 
 int main(int argc, char **argv)
 {
-    if (argc == 2 && strcmp(argv[1], "--help") == 0) {
+    if (argc == 2 && strcmp(argv[1], "-h") == 0) {
         usage(argv[0], stdout);
+        return EXIT_SUCCESS;
+    }
+    if (argc == 2 && strcmp(argv[1], "--help") == 0) {
+        detailed_help(argv[0]);
         return EXIT_SUCCESS;
     }
     bool foreground = argc > 1 && strcmp(argv[1], "--foreground") == 0;
