@@ -95,6 +95,7 @@ set -- "${paths[@]}"
 #   ↓ - non-empty
 [[ -n "$2" ]] || die "Empty target path"
 
+# проверяем завимимости
 for dependency in realpath find mkdir mktemp rm; do
     command -v "$dependency" >/dev/null 2>&1 || die "Required command not found: $dependency"
 done
