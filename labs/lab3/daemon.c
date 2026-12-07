@@ -1,15 +1,15 @@
 #define _DEFAULT_SOURCE
 #define _XOPEN_SOURCE 700
 
+#include "snapshot.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdarg.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,21 +23,8 @@ struct config {
     int interval_seconds;
 };
 
-struct file_entry {
-    char *path;
-    struct timespec modified;
-    off_t size;
-};
-
-struct snapshot {
-    struct file_entry *files;
-    size_t count;
-    size_t capacity;
-};
-
 static char journal_path[PATH_MAX];
 static FILE *journal;
-static struct snapshot *collecting;
 
 static bool open_journal(void)
 {
@@ -134,7 +121,9 @@ static bool load_config(const char *path, struct config *config, char *error, si
     size_t number = 0;
     bool has_directory = false;
     bool has_interval = false;
+    // валидность конфига
     bool valid = false;
+    // причина, по которой ломается конфиг
     const char *reason = NULL;
 
     while (getline(&line, &capacity, input) >= 0) {
@@ -201,82 +190,10 @@ static bool load_config(const char *path, struct config *config, char *error, si
     return valid;
 }
 
-static void free_snapshot(struct snapshot *snapshot)
-{
-    for (size_t i = 0; i < snapshot->count; ++i)
-        free(snapshot->files[i].path);
-    free(snapshot->files);
-    *snapshot = (struct snapshot){0};
-}
-
-static bool is_journal_file(const char *path)
-{
-    size_t length = strlen(journal_path);
-    if (strncmp(path, journal_path, length) != 0)
-        return false;
-    const char *suffix = path + length;
-    return *suffix == '\0' ||
-           (suffix[0] == '.' && suffix[1] >= '1' && suffix[1] <= '3' && suffix[2] == '\0');
-}
-
-/* nftw does not pass user data. collecting points to the active scan. */
-static int collect_file(const char *path, const struct stat *st, int type, struct FTW *info)
-{
-    (void)info;
-    if (type == FTW_DNR || type == FTW_NS) {
-        errno = type == FTW_DNR ? EACCES : EIO;
-        return 1;
-    }
-    if (type != FTW_F || !S_ISREG(st->st_mode) || is_journal_file(path))
-        return 0;
-
-    if (collecting->count == collecting->capacity) {
-        size_t capacity = collecting->capacity ? collecting->capacity * 2 : 64;
-        if (capacity < collecting->capacity ||
-            capacity > SIZE_MAX / sizeof *collecting->files) {
-            errno = ENOMEM;
-            return 1;
-        }
-        struct file_entry *files = realloc(collecting->files, capacity * sizeof *files);
-        if (!files)
-            return 1;
-        collecting->files = files;
-        collecting->capacity = capacity;
-    }
-    char *copy = strdup(path);
-    if (!copy)
-        return 1;
-    collecting->files[collecting->count++] = (struct file_entry){copy, st->st_mtim, st->st_size};
-    return 0;
-}
-
-static int by_path(const void *left, const void *right)
-{
-    const struct file_entry *first = left;
-    const struct file_entry *second = right;
-    return strcmp(first->path, second->path);
-}
-
-static bool read_snapshot(const char *directory, struct snapshot *snapshot)
-{
-    collecting = snapshot;
-    int status = nftw(directory, collect_file, 16, FTW_PHYS);
-    collecting = NULL;
-    if (status != 0) {
-        int error = errno;
-        free_snapshot(snapshot);
-        errno = error;
-        return false;
-    }
-    if (snapshot->count > 1)
-        qsort(snapshot->files, snapshot->count, sizeof *snapshot->files, by_path);
-    return true;
-}
-
 static void check_files(const struct config *config, struct snapshot *previous)
 {
     struct snapshot current = {0};
-    if (!read_snapshot(config->directory, &current)) {
+    if (!read_snapshot(config->directory, journal_path, &current)) {
         log_event(LOG_ERR, "Scan failed for %s: %s", config->directory, strerror(errno));
         return;
     }
@@ -322,7 +239,7 @@ static void reload(const char *config_path, struct config *config, struct snapsh
     }
     if (strcmp(config->directory, next.directory) != 0) {
         struct snapshot fresh = {0};
-        if (!read_snapshot(next.directory, &fresh)) {
+        if (!read_snapshot(next.directory, journal_path, &fresh)) {
             log_event(LOG_ERR, "SIGHUP: configuration unchanged; scan failed for %s: %s",
                       next.directory, strerror(errno));
             return;
@@ -462,7 +379,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     struct snapshot previous = {0};
-    if (!read_snapshot(config.directory, &previous)) {
+    if (!read_snapshot(config.directory, journal_path, &previous)) {
         fprintf(stderr, "Initial scan failed for %s: %s\n", config.directory, strerror(errno));
         return EXIT_FAILURE;
     }
