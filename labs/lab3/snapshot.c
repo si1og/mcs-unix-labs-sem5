@@ -47,7 +47,12 @@ static bool append_file(struct snapshot *snapshot, const char *path, const struc
     char *copy = strdup(path);
     if (!copy)
         return false;
-    snapshot->files[snapshot->count++] = (struct file_entry){copy, st->st_mtim, st->st_size};
+    snapshot->files[snapshot->count++] = (struct file_entry){
+        .path = copy,
+        .modified = st->st_mtim,
+        .size = st->st_size,
+        .permissions = st->st_mode & 07777
+    };
     return true;
 }
 
@@ -77,7 +82,6 @@ static bool walk_directory(int parent_fd, const char *name, const char *path,
 
     bool success = true;
     for (;;) {
-        /* A NULL entry can mean either end of directory or a read error. */
         errno = 0;
         struct dirent *entry = readdir(directory);
         if (!entry) {
@@ -128,6 +132,7 @@ static int by_path(const void *left, const void *right)
 
 bool read_snapshot(const char *directory, const char *journal_path, struct snapshot *snapshot)
 {
+    // AT_FDCWD - относительный путь из текущего каталога
     if (!walk_directory(AT_FDCWD, directory, directory, journal_path, snapshot)) {
         int error = errno;
         free_snapshot(snapshot);

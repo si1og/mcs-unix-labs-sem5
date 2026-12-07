@@ -10,6 +10,7 @@ struct file_entry {
     char *path;
     struct timespec modified;
     off_t size;
+    mode_t permissions;
 };
 
 struct snapshot {

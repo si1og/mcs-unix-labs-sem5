@@ -212,9 +212,15 @@ static void check_files(const struct config *config, struct snapshot *previous)
             ++deleted;
             ++before;
         } else {
+            bool permissions_changed = old->permissions != new->permissions;
             if (old->modified.tv_sec != new->modified.tv_sec ||
-                old->modified.tv_nsec != new->modified.tv_nsec || old->size != new->size) {
-                log_event(LOG_INFO, "MODIFIED %s", new->path);
+                old->modified.tv_nsec != new->modified.tv_nsec ||
+                old->size != new->size || permissions_changed) {
+                if (permissions_changed)
+                    log_event(LOG_INFO, "MODIFIED %s (permissions %04o -> %04o)",
+                              new->path, (unsigned)old->permissions, (unsigned)new->permissions);
+                else
+                    log_event(LOG_INFO, "MODIFIED %s", new->path);
                 ++modified;
             }
             ++before;
@@ -283,6 +289,7 @@ static int run_daemon(bool foreground, const sigset_t *signals, const char *conf
         }
     }
 
+    // открываем запись в системный лог
     openlog("lab3-daemon", LOG_PID, LOG_DAEMON);
     if (!foreground && !detach()) {
         log_event(LOG_ERR, "Cannot detach: %s", strerror(errno));
