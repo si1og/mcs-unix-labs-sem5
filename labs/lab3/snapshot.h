@@ -6,40 +6,40 @@
 #include <sys/types.h>
 #include <time.h>
 
-struct snapshot_entry {
-    char *path;
-    struct timespec modified;
-    off_t size;
-    mode_t permissions;
-    bool directory;
+struct SnapshotEntry {
+  char* path;
+  struct timespec modified;
+  off_t size;
+  mode_t permissions;
+  bool directory;
 };
 
-struct snapshot {
-    struct snapshot_entry *entries;
-    size_t count;
-    size_t capacity;
+struct Snapshot {
+  struct SnapshotEntry* entries;
+  size_t count;
+  size_t capacity;
 };
 
-struct scan_problem {
-    char *path;
-    const char *operation;
-    int error;
-    struct scan_problem *next;
+struct ScanProblem {
+  char* path;
+  const char* operation;
+  int error;
+  struct ScanProblem* next;
 };
 
-struct scan_result {
-    struct snapshot snapshot;
-    struct scan_problem *problems;
-    const char *root_operation;
-    int root_error;
+struct ScanResult {
+  struct Snapshot snapshot;
+  struct ScanProblem* problems;
+  const char* rootOperation;
+  int rootError;
 };
 
 /* A successful collection may still contain an unavailable root or branches. */
-bool read_snapshot(const char *directory, const char *journal_path, struct scan_result *scan);
-bool scan_skipped_path(const struct scan_result *scan, const char *path);
-bool snapshot_contains(const struct snapshot *snapshot, const char *path);
-bool preserve_skipped_entries(struct scan_result *scan, const struct snapshot *previous);
-void free_scan(struct scan_result *scan);
-void free_snapshot(struct snapshot *snapshot);
+bool readSnapshot(const char* directory, const char* journalPath, struct ScanResult* scan);
+bool scanSkippedPath(const struct ScanResult* scan, const char* path);
+bool snapshotContains(const struct Snapshot* snapshot, const char* path);
+bool preserveSkippedEntries(struct ScanResult* scan, const struct Snapshot* previous);
+void freeScan(struct ScanResult* scan);
+void freeSnapshot(struct Snapshot* snapshot);
 
 #endif
