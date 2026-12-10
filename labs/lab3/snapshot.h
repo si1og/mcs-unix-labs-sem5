@@ -36,8 +36,8 @@ struct ScanResult {
 
 /* A successful collection may still contain an unavailable root or branches. */
 bool readSnapshot(const char* directory, const char* journalPath, struct ScanResult* scan);
-bool scanSkippedPath(const struct ScanResult* scan, const char* path);
-bool snapshotContains(const struct Snapshot* snapshot, const char* path);
+bool isPathInSkippedBranch(const struct ScanResult* scan, const char* path);
+bool snapshotContainsPath(const struct Snapshot* snapshot, const char* path);
 bool preserveSkippedEntries(struct ScanResult* scan, const struct Snapshot* previous);
 void freeScan(struct ScanResult* scan);
 void freeSnapshot(struct Snapshot* snapshot);

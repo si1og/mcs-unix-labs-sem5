@@ -23,6 +23,10 @@ struct Config {
   int intervalSeconds;
 };
 
+enum {
+  CONFIG_RETRY_SECONDS = 5
+};
+
 enum IssueScope {
   ROOT_ISSUE,
   BRANCH_ISSUE,
@@ -49,6 +53,7 @@ struct SystemProblem {
 struct Monitoring {
   struct Snapshot previous;
   bool hasBaseline;
+  bool hasConfig;
 };
 
 static char journalPath[PATH_MAX];
@@ -72,9 +77,35 @@ static bool openJournal(void) {
       journalNeedsHeader = true;
     }
     fclose(journal);
+  } else if (runHasLog) {
+    journalNeedsHeader = true;
   }
   journal = next;
   return true;
+}
+
+static bool openConfiguredJournal(const char* configPath) {
+  if (!journalPath[0]) {
+    char parent[PATH_MAX], resolved[PATH_MAX];
+    size_t parentLength = (size_t)(strrchr(configPath, '/') - configPath);
+    if (parentLength == 0) {
+      strcpy(parent, "/");
+    } else {
+      memcpy(parent, configPath, parentLength);
+      parent[parentLength] = '\0';
+    }
+    if (!realpath(parent, resolved)) {
+      return false;
+    }
+    const char* separator = strcmp(resolved, "/") == 0 ? "" : "/";
+    int length = snprintf(journalPath, sizeof journalPath, "%s%sdaemon.log", resolved, separator);
+    if (length < 0 || (size_t)length >= sizeof journalPath) {
+      journalPath[0] = '\0';
+      errno = ENAMETOOLONG;
+      return false;
+    }
+  }
+  return openJournal();
 }
 
 /* Rotate on the first log entry of a new local day. */
@@ -138,7 +169,7 @@ static void updateSystemProblem(struct SystemProblem* problem, const char* opera
   problem->error = error;
 }
 
-static void timestamp(time_t value, char* stamp, size_t size) {
+static void formatTimestamp(time_t value, char* stamp, size_t size) {
   struct tm localTime;
   if (!localtime_r(&value, &localTime) || !strftime(stamp, size, "%Y-%m-%d %H:%M:%S", &localTime)) {
     snprintf(stamp, size, "unknown time");
@@ -149,21 +180,24 @@ static void logEvent(int priority, const char* format, ...) {
   va_list args;
   if (priority <= LOG_NOTICE) {
     va_start(args, format);
-    syslog(priority, format, args);
+    vsyslog(priority, format, args);
     va_end(args);
+  }
+  if (!journal) {
+    return;
   }
 
   static struct SystemProblem rotationProblem, writeProblem;
   time_t now = time(NULL);
   char stamp[32];
-  timestamp(now, stamp, sizeof stamp);
+  formatTimestamp(now, stamp, sizeof stamp);
   int rotationError = rotateJournal(now) ? 0 : (errno ? errno : EIO);
   updateSystemProblem(&rotationProblem, "rotate journal", rotationError);
 
   clearerr(journal);
   if (journalNeedsHeader && runHasLog) {
     char started[32];
-    timestamp(runStarted, started, sizeof started);
+    formatTimestamp(runStarted, started, sizeof started);
     fprintf(journal, "%s === RUN CONTINUED pid=%ld started=%s ===\n", stamp, (long)getpid(),
             started);
   }
@@ -180,7 +214,7 @@ static void logEvent(int priority, const char* format, ...) {
   }
 }
 
-static struct ActiveIssue** issueSlot(enum IssueScope scope, const char* path) {
+static struct ActiveIssue** findIssueSlot(enum IssueScope scope, const char* path) {
   struct ActiveIssue** slot = &issues;
   while (*slot && ((*slot)->scope != scope || strcmp((*slot)->path, path) != 0)) {
     slot = &(*slot)->next;
@@ -193,7 +227,7 @@ static void reportIssue(enum IssueScope scope,
                         const char* operation,
                         const char* reason) {
   static struct SystemProblem memoryProblem;
-  struct ActiveIssue** slot = issueSlot(scope, path);
+  struct ActiveIssue** slot = findIssueSlot(scope, path);
   struct ActiveIssue* issue = *slot;
   if (issue && strcmp(issue->operation, operation) == 0 && strcmp(issue->reason, reason) == 0) {
     return;
@@ -242,14 +276,14 @@ static void finishIssue(struct ActiveIssue** slot, bool restored, const char* re
 }
 
 static void resolveIssue(enum IssueScope scope, const char* path, const char* reason) {
-  struct ActiveIssue** slot = issueSlot(scope, path);
+  struct ActiveIssue** slot = findIssueSlot(scope, path);
   if (*slot) {
     finishIssue(slot, true, reason);
   }
 }
 
-// для чтения конфига
-static char* trim(char* str) {
+// обрезаем пробелы при чтении конфига
+static char* trimWhitespace(char* str) {
   while (isspace((unsigned char)*str)) {
     ++str;
   }
@@ -261,10 +295,11 @@ static char* trim(char* str) {
   return str;
 }
 
+// функция загрузки конфига из файла
 static bool loadConfig(const char* path, struct Config* config, char* error, size_t errorSize) {
   FILE* input = fopen(path, "r");
   if (!input) {
-    snprintf(error, errorSize, "%s: %s", path, strerror(errno));
+    snprintf(error, errorSize, "%s", strerror(errno));
     return false;
   }
 
@@ -280,7 +315,7 @@ static bool loadConfig(const char* path, struct Config* config, char* error, siz
 
   while (getline(&line, &capacity, input) >= 0) {
     ++number;
-    char* key = trim(line);
+    char* key = trimWhitespace(line);
     // скипаем комменты
     if (*key == '\0' || *key == '#') {
       continue;
@@ -292,8 +327,8 @@ static bool loadConfig(const char* path, struct Config* config, char* error, siz
     }
     // читаем ключ-значние
     *value++ = '\0';
-    key = trim(key);
-    value = trim(value);
+    key = trimWhitespace(key);
+    value = trimWhitespace(value);
     if (strcmp(key, "directory") == 0) {
       if (hasDirectory || *value == '\0') {
         reason = "expected one nonempty directory value";
@@ -331,11 +366,11 @@ static bool loadConfig(const char* path, struct Config* config, char* error, siz
     }
   }
   if (reason) {
-    snprintf(error, errorSize, "%s:%zu: %s", path, number, reason);
+    snprintf(error, errorSize, "line %zu: %s", number, reason);
   } else if (!feof(input)) {
-    snprintf(error, errorSize, "Cannot read %s: %s", path, strerror(errno));
+    snprintf(error, errorSize, "Cannot read configuration: %s", strerror(errno));
   } else if (!hasDirectory || !hasInterval) {
-    snprintf(error, errorSize, "%s: directory and interval_seconds are required", path);
+    snprintf(error, errorSize, "directory and interval_seconds are required");
   } else {
     valid = true;
   }
@@ -351,11 +386,11 @@ static void updateBranchIssues(const struct ScanResult* scan) {
   struct ActiveIssue** slot = &issues;
   while (*slot) {
     struct ActiveIssue* issue = *slot;
-    if (issue->scope != BRANCH_ISSUE || scanSkippedPath(scan, issue->path)) {
+    if (issue->scope != BRANCH_ISSUE || isPathInSkippedBranch(scan, issue->path)) {
       slot = &issue->next;
       continue;
     }
-    bool restored = snapshotContains(&scan->snapshot, issue->path);
+    bool restored = snapshotContainsPath(&scan->snapshot, issue->path);
     finishIssue(slot, restored,
                 restored ? "is accessible again" : "is no longer present in the scan");
   }
@@ -412,7 +447,7 @@ static void compareSnapshots(const struct Snapshot* previous,
   }
 }
 
-static void checkFiles(const struct Config* config, struct Monitoring* monitor) {
+static void scanWatchedTree(const struct Config* config, struct Monitoring* monitor) {
   const char* directory = config->directory;
   struct ScanResult scan = {0};
   if (!readSnapshot(directory, journalPath, &scan)) {
@@ -455,32 +490,48 @@ static void resetMonitor(struct Monitoring* monitor) {
   }
 }
 
-static void reload(const char* configPath, struct Config* config, struct Monitoring* monitor) {
-  if (!openJournal()) {
-    reportIssue(REOPEN_ISSUE, journalPath, "reopen journal", strerror(errno));
+static void tryOpenConfiguredJournal(const char* configPath) {
+  if (!openConfiguredJournal(configPath)) {
+    reportIssue(REOPEN_ISSUE, configPath, "open journal next to", strerror(errno));
   } else {
-    resolveIssue(REOPEN_ISSUE, journalPath, "was reopened");
-  }
-  struct Config next;
-  char error[PATH_MAX + 128];
-  if (!loadConfig(configPath, &next, error, sizeof error)) {
-    reportIssue(CONFIG_ISSUE, configPath, "SIGHUP: configuration unchanged for", error);
-    return;
-  }
-  resolveIssue(CONFIG_ISSUE, configPath, "was reloaded");
-  bool directoryChanged = strcmp(config->directory, next.directory) != 0;
-  if (directoryChanged) {
-    resetMonitor(monitor);
-  }
-  *config = next;
-  logEvent(LOG_INFO, "SIGHUP: reloaded directory %s, interval %d s", config->directory,
-           config->intervalSeconds);
-  if (directoryChanged) {
-    checkFiles(config, monitor);
+    resolveIssue(REOPEN_ISSUE, configPath, "journal was opened");
   }
 }
 
-static bool detach(void) {
+static void loadOrReloadConfig(const char* configPath,
+                               struct Config* config,
+                               struct Monitoring* monitor) {
+  struct Config next;
+  char error[PATH_MAX + 128];
+  bool hadConfig = monitor->hasConfig;
+  if (!loadConfig(configPath, &next, error, sizeof error)) {
+    reportIssue(CONFIG_ISSUE, configPath,
+                hadConfig ? "SIGHUP: configuration unchanged for" : "load configuration", error);
+    return;
+  }
+  resolveIssue(CONFIG_ISSUE, configPath, hadConfig ? "was reloaded" : "was loaded");
+  bool directoryChanged = !hadConfig || strcmp(config->directory, next.directory) != 0;
+  if (hadConfig && directoryChanged) {
+    resetMonitor(monitor);
+  }
+  *config = next;
+  monitor->hasConfig = true;
+  logEvent(LOG_INFO, "%s directory %s, interval %d s",
+           hadConfig ? "SIGHUP: reloaded" : "Configuration loaded:", config->directory,
+           config->intervalSeconds);
+  if (directoryChanged) {
+    scanWatchedTree(config, monitor);
+  }
+}
+
+static void reloadConfigAndJournal(const char* configPath,
+                                   struct Config* config,
+                                   struct Monitoring* monitor) {
+  tryOpenConfiguredJournal(configPath);
+  loadOrReloadConfig(configPath, config, monitor);
+}
+
+static bool detachFromTerminal(void) {
   if (setsid() < 0 || chdir("/") < 0) {
     return false;
   }
@@ -517,27 +568,51 @@ static int runDaemon(bool foreground,
 
   // открываем запись в системный лог
   openlog("lab3-daemon", LOG_PID, LOG_DAEMON);
+  int journalError = openConfiguredJournal(configPath) ? 0 : errno;
+  char configError[PATH_MAX + 128];
+  monitor->hasConfig = loadConfig(configPath, config, configError, sizeof configError);
   runStarted = time(NULL);
-  logEvent(LOG_NOTICE, "=== RUN START pid=%ld: directory %s, interval %d s ===", (long)getpid(),
-           config->directory, config->intervalSeconds);
-  if (!foreground && !detach()) {
+  if (monitor->hasConfig) {
+    logEvent(LOG_NOTICE, "=== RUN START pid=%ld: directory %s, interval %d s ===", (long)getpid(),
+             config->directory, config->intervalSeconds);
+  } else {
+    logEvent(LOG_NOTICE, "=== RUN START pid=%ld: waiting for config %s ===", (long)getpid(),
+             configPath);
+  }
+  runHasLog = true;
+  if (journalError) {
+    reportIssue(REOPEN_ISSUE, configPath, "open journal next to", strerror(journalError));
+  }
+  if (!foreground && !detachFromTerminal()) {
     reportIssue(RUNTIME_ISSUE, "daemon", "detach", strerror(errno));
     logEvent(LOG_NOTICE, "=== RUN END pid=%ld: startup failed ===", (long)getpid());
     return EXIT_FAILURE;
   }
-  checkFiles(config, monitor);
+  if (monitor->hasConfig) {
+    scanWatchedTree(config, monitor);
+  } else {
+    reportIssue(CONFIG_ISSUE, configPath, "load configuration", configError);
+  }
 
   for (;;) {
-    struct timespec delay = {config->intervalSeconds, 0};
+    int interval = monitor->hasConfig ? config->intervalSeconds : CONFIG_RETRY_SECONDS;
+    struct timespec delay = {interval, 0};
     int receivedSignal = sigtimedwait(signals, NULL, &delay);
     if (receivedSignal == SIGTERM) {
       logEvent(LOG_NOTICE, "=== RUN END pid=%ld: SIGTERM: stopped ===", (long)getpid());
       return EXIT_SUCCESS;
     }
     if (receivedSignal == SIGHUP) {
-      reload(configPath, config, monitor);
+      reloadConfigAndJournal(configPath, config, monitor);
     } else if (receivedSignal < 0 && errno == EAGAIN) {
-      checkFiles(config, monitor);
+      if (!journal) {
+        tryOpenConfiguredJournal(configPath);
+      }
+      if (monitor->hasConfig) {
+        scanWatchedTree(config, monitor);
+      } else {
+        loadOrReloadConfig(configPath, config, monitor);
+      }
     } else if (receivedSignal < 0 && errno != EINTR) {
       reportIssue(RUNTIME_ISSUE, "daemon", "wait for signals", strerror(errno));
       logEvent(LOG_NOTICE, "=== RUN END pid=%ld: signal wait failed ===", (long)getpid());
@@ -546,15 +621,15 @@ static int runDaemon(bool foreground,
   }
 }
 
-static void usage(const char* program, FILE* stream) {
+static void printUsage(const char* program, FILE* stream) {
   fprintf(stream,
           "Usage: %s [--foreground] [CONFIG]\n"
           "       %s -h | --help\n",
           program, program);
 }
 
-static void detailedHelp(const char* program) {
-  usage(program, stdout);
+static void printDetailedHelp(const char* program) {
+  printUsage(program, stdout);
   puts("\nRecursively monitor a directory for changes to files and subdirectories.\n"
        "\nOptions:\n"
        "  --foreground   Stay in the foreground. By default the daemon runs in\n"
@@ -564,6 +639,7 @@ static void detailedHelp(const char* program) {
        "\nConfiguration:\n"
        "  CONFIG defaults to ./daemon.conf. Set directory to the directory to\n"
        "  watch and interval_seconds to a positive number of seconds.\n"
+       "  Before the first valid configuration, the daemon retries every 5 seconds.\n"
        "  Relative directory paths are resolved from the config file's directory.\n"
        "  If the watched directory is unavailable, the daemon retries each interval.\n"
        "  The daemon writes daemon.log next to the config file.\n"
@@ -574,31 +650,52 @@ static void detailedHelp(const char* program) {
          program);
 }
 
+static bool absoluteConfigPath(const char* requested, char* path) {
+  if (!*requested) {
+    errno = ENOENT;
+    return false;
+  }
+  if (realpath(requested, path)) {
+    return true;
+  }
+
+  int length;
+  if (*requested == '/') {
+    length = snprintf(path, PATH_MAX, "%s", requested);
+  } else {
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) {
+      return false;
+    }
+    const char* separator = strcmp(cwd, "/") == 0 ? "" : "/";
+    length = snprintf(path, PATH_MAX, "%s%s%s", cwd, separator, requested);
+  }
+  if (length < 0 || length >= PATH_MAX) {
+    errno = ENAMETOOLONG;
+    return false;
+  }
+  return true;
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && strcmp(argv[1], "-h") == 0) {
-    usage(argv[0], stdout);
+    printUsage(argv[0], stdout);
     return EXIT_SUCCESS;
   }
   if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-    detailedHelp(argv[0]);
+    printDetailedHelp(argv[0]);
     return EXIT_SUCCESS;
   }
   bool foreground = argc > 1 && strcmp(argv[1], "--foreground") == 0;
   int argument = foreground ? 2 : 1;
   if (argc > argument + 1 || (argc > argument && argv[argument][0] == '-')) {
-    usage(argv[0], stderr);
+    printUsage(argv[0], stderr);
     return EXIT_FAILURE;
   }
   const char* requested = argc > argument ? argv[argument] : "daemon.conf";
-  char configPath[PATH_MAX], error[PATH_MAX + 128];
-  if (!realpath(requested, configPath)) {
+  char configPath[PATH_MAX];
+  if (!absoluteConfigPath(requested, configPath)) {
     fprintf(stderr, "%s: %s\n", requested, strerror(errno));
-    return EXIT_FAILURE;
-  }
-  int length = snprintf(journalPath, sizeof journalPath, "%.*s/daemon.log",
-                        (int)(strrchr(configPath, '/') - configPath), configPath);
-  if (length < 0 || (size_t)length >= sizeof journalPath) {
-    fprintf(stderr, "Journal path is too long\n");
     return EXIT_FAILURE;
   }
 
@@ -610,24 +707,17 @@ int main(int argc, char** argv) {
     perror("sigprocmask");
     return EXIT_FAILURE;
   }
-  struct Config config;
-  if (!loadConfig(configPath, &config, error, sizeof error)) {
-    fprintf(stderr, "%s\n", error);
-    return EXIT_FAILURE;
-  }
   umask(027);
-  if (!openJournal()) {
-    fprintf(stderr, "Cannot open %s: %s\n", journalPath, strerror(errno));
-    return EXIT_FAILURE;
-  }
-
+  struct Config config = {0};
   struct Monitoring monitor = {0};
   int result = runDaemon(foreground, &signals, configPath, &config, &monitor);
   freeSnapshot(&monitor.previous);
   while (issues) {
     removeIssue(&issues);
   }
-  fclose(journal);
+  if (journal) {
+    fclose(journal);
+  }
   closelog();
   return result;
 }

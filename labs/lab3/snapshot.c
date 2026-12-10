@@ -195,7 +195,7 @@ bool readSnapshot(const char* directory, const char* journalPath, struct ScanRes
   return true;
 }
 
-bool scanSkippedPath(const struct ScanResult* scan, const char* path) {
+bool isPathInSkippedBranch(const struct ScanResult* scan, const char* path) {
   for (const struct ScanProblem* problem = scan->problems; problem; problem = problem->next) {
     size_t length = strlen(problem->path);
     if (strncmp(path, problem->path, length) == 0 &&
@@ -211,7 +211,7 @@ static bool containsPath(const struct SnapshotEntry* entries, size_t count, cons
   return count != 0 && bsearch(&key, entries, count, sizeof *entries, compareByPath) != NULL;
 }
 
-bool snapshotContains(const struct Snapshot* snapshot, const char* path) {
+bool snapshotContainsPath(const struct Snapshot* snapshot, const char* path) {
   return containsPath(snapshot->entries, snapshot->count, path);
 }
 
@@ -224,8 +224,8 @@ bool preserveSkippedEntries(struct ScanResult* scan, const struct Snapshot* prev
   size_t observed = current->count;
   for (size_t i = 0; i < previous->count; ++i) {
     struct SnapshotEntry old = previous->entries[i];
-    if (scanSkippedPath(scan, old.path) && !containsPath(current->entries, observed, old.path) &&
-        !appendEntry(current, old)) {
+    if (isPathInSkippedBranch(scan, old.path) &&
+        !containsPath(current->entries, observed, old.path) && !appendEntry(current, old)) {
       return false;
     }
   }
